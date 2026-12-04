@@ -36,11 +36,15 @@ class UpdaterTest(unittest.TestCase):
         (self.repo / REL).mkdir(parents=True)
         git(self.repo, "init", "-q", "-b", "main")
 
-    def commit(self, **files):
+    def commit(self, message="c", **files):
         for name, data in files.items():
             (self.repo / REL / (name + ".cfg")).write_bytes(data)
         git(self.repo, "add", "-A")
-        git(self.repo, "commit", "-qm", "c")
+        git(self.repo, "commit", "-qm", message)
+
+    def head(self):
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(self.repo), check=True,
+                              stdout=subprocess.PIPE).stdout.decode().strip()
 
     def updater(self, repo=None, **kw):
         return up.Updater(self.config, repo or self.repo, REL, log_path=self.tmp / "log", **kw)
@@ -98,6 +102,67 @@ class UpdaterTest(unittest.TestCase):
         self.assertEqual(self.live().read_bytes(), edited)
         self.assertEqual(self.base(), V1)
         self.assertIn(b"<<<<<<< current", (self.config / "p.cfg.conflict").read_bytes())
+
+    def test_urgent_conflict_takes_update_keeps_calibration_and_copy(self):
+        self.commit(p=V1)
+        self.run_merge(); self.updater().record_success([])
+        edited = V1.replace(b"y: 1", b"y: 5") + SAVE
+        self.live().write_bytes(edited)
+        self.commit(p=V2)
+        u = self.updater()
+        try:
+            changed, conflicts = u.merge_configs(self.repo / REL, urgent=True)
+        finally:
+            u.cleanup()
+        self.assertEqual((changed, conflicts), (True, []))
+        self.assertEqual(self.live().read_bytes(), V2 + b"\n" + SAVE)
+        self.assertEqual((self.config / "p.cfg.mine").read_bytes(), edited)
+        self.assertEqual(self.base(), V2)
+        self.assertFalse((self.config / "p.cfg.conflict").exists())
+
+    def test_urgent_drops_the_templates_own_save_config(self):
+        tsave = SAVE.replace(b"21.0", b"99.0")   # the template's default calibration
+        self.commit(p=V1 + tsave)
+        self.run_merge(); self.updater().record_success([])
+        self.live().write_bytes(V1.replace(b"y: 1", b"y: 5") + SAVE)
+        self.commit(p=V2 + tsave)
+        u = self.updater()
+        try:
+            self.assertEqual(u.merge_configs(self.repo / REL, urgent=True), (True, []))
+        finally:
+            u.cleanup()
+        self.assertEqual(self.live().read_bytes(), V2 + b"\n" + SAVE)
+
+    def test_repair_keeps_the_last_save_config(self):
+        tsave = SAVE.replace(b"21.0", b"99.0")
+        broken = V2 + tsave + b"\n" + SAVE
+        self.live().write_bytes(broken)
+        (self.config / ".opencreator-updater" / "base").mkdir(parents=True)
+        (self.config / ".opencreator-updater" / "base" / "p.cfg").write_bytes(broken)  # bases left alone
+        self.updater().repair_save_config()
+        self.assertEqual(self.live().read_bytes(), V2 + SAVE)
+        self.assertEqual((self.config / "p.cfg.before-save-fix").read_bytes(), broken)
+        self.assertEqual(self.base(), broken)
+        self.updater().repair_save_config()          # one block: nothing to do
+        self.assertEqual(self.live().read_bytes(), V2 + SAVE)
+
+    def test_urgent_flag_counts_until_applied(self):
+        self.commit(p=V1)
+        u = self.updater()
+        u.record_success([], self.head())
+        self.commit("fix the macro --urgent", p=V2)
+        self.commit("docs", p=V2 + b"\n")
+        self.assertTrue(u.urgent())            # an unapplied commit says --urgent
+        u.record_success([], self.head())
+        self.commit("next", p=V1)
+        self.assertFalse(u.urgent())
+        self.commit("not--urgent", p=V2)       # only the whole word counts
+        self.assertFalse(u.urgent())
+        # a message that only mentions the flag doesn't count (4eee2c4's subject)
+        self.commit("updater: --urgent takes the update over conflicts, restarts itself -nover", p=V1)
+        self.assertFalse(u.urgent())
+        self.commit("fix it --urgent -nover", p=V2)
+        self.assertTrue(u.urgent())
 
     def test_crlf_live_merges(self):
         self.commit(p=V1)
@@ -343,6 +408,7 @@ class McuSyncTest(unittest.TestCase):
         self.s = up.SocUpdater(config_dir=self.tmp / "config", clone=self.tmp / "clone",
                                ocdir=self.tmp / "oc", log_path=self.tmp / "log")
         self.s.api = self.api
+        self.s.live_flash = True
 
     def api(self, path, method="GET", body=None, timeout=10):
         if "print_stats" in path:
@@ -443,6 +509,29 @@ class McuSyncTest(unittest.TestCase):
         self.s.sync_mcu()
         self.assertEqual((pending / "flash.sh").read_text(), "installer\n")
         self.assertFalse((pending / "eBoard.hex").exists())
+        # Nor flashed live while the power-on flash is queued
+        self.assertEqual(self.flashed_sets(), [])
+
+    def test_stock_kernel_queues_for_power_on(self):
+        self.hexes(**{"eBoard.hex": b"e1", "mainBoardGD.hex": b"m1"})
+        self.set_flasher()
+        self.stock_tools()
+        self.s.live_flash = False
+        self.s.sync_mcu()
+        self.s.sync_mcu()
+        self.assertEqual(self.flashed_sets(), [])
+        pending = self.tmp / "oc" / "mcu-flash-pending"
+        self.assertEqual(sorted(p.name for p in pending.iterdir()),
+                         ["IAPCommand", "ISPCommand", "SHA256SUMS", "eBoard.hex",
+                          "flash.sh", "mainBoardGD.hex"])
+        self.assertEqual((self.tmp / "log").read_text().count("staged for flashing"), 1)
+        # The power-on flash clears the folder: the same files aren't queued again
+        shutil.rmtree(pending)
+        self.s.sync_mcu()
+        self.assertFalse(pending.exists())
+        self.hexes(**{"eBoard.hex": b"e2"})
+        self.s.sync_mcu()
+        self.assertTrue((pending / "flash.sh").exists())
 
     def test_not_during_a_print(self):
         self.hexes(**{"eBoard.hex": b"e1"})
@@ -453,6 +542,44 @@ class McuSyncTest(unittest.TestCase):
         self.state = "standby"
         self.s.sync_mcu()
         self.assertEqual(self.flashed_sets(), ["eBoard.hex "])
+
+    def test_unavailable_status_defers_then_retries(self):
+        self.hexes(**{"eBoard.hex": b"e1"})
+        self.set_flasher()
+        real_api = self.s.api
+        def unavailable(path, method="GET", body=None, timeout=10):
+            if "print_stats" in path:
+                raise TimeoutError("Moonraker unavailable")
+            return real_api(path, method, body, timeout)
+        self.s.api = unavailable
+        self.s.sync_mcu()
+        self.assertEqual(self.flashed_sets(), [])
+        self.assertIn("deferring updates", (self.tmp / "log").read_text())
+        self.s.api = real_api
+        self.s.sync_mcu()
+        self.assertEqual(self.flashed_sets(), ["eBoard.hex "])
+
+    def test_malformed_status_defers_then_retries(self):
+        self.hexes(**{"eBoard.hex": b"e1"})
+        self.set_flasher()
+        real_api = self.s.api
+        def malformed(path, method="GET", body=None, timeout=10):
+            if "print_stats" in path:
+                return {"result": {"status": {}}}
+            return real_api(path, method, body, timeout)
+        self.s.api = malformed
+        self.s.sync_mcu()
+        self.assertEqual(self.flashed_sets(), [])
+        self.s.api = real_api
+        self.s.sync_mcu()
+        self.assertEqual(self.flashed_sets(), ["eBoard.hex "])
+
+    def test_unknown_state_defers(self):
+        self.hexes(**{"eBoard.hex": b"e1"})
+        self.set_flasher()
+        self.state = "restarting"
+        self.s.sync_mcu()
+        self.assertEqual(self.flashed_sets(), [])
 
 
 @unittest.skipUnless(shutil.which("git"), "needs git")

@@ -43,6 +43,24 @@ For each template it keeps a copy of the last version it applied, the **base**
 5. **Both changed the same lines:** a conflict. The live file is left exactly as it was,
    and the attempted merge, with `<<<<<<<` markers, goes beside it as `<file>.conflict`.
    Resolve it by hand, copy it over, and restart Klipper.
+6. **Urgent updates:** when a commit not yet applied has `--urgent` at the end of a line
+   of its message (`fix ... --urgent`, also `--urgent -nover`), a file that would conflict
+   (5., or no baseline below) takes the new template instead. A message that only
+   mentions the flag mid-line doesn't count. Your copy is saved beside it as
+   `<file>.mine`, and your `SAVE_CONFIG` block replaces the template's own. For fixes a
+   half-merged config would break, like a macro one file calls and a conflicted file
+   defines (`_OC_TOOL_SWAP`). Without the last applied commit in the checkout, only the
+   newest commit's message counts.
+
+Every check also repairs a live config with more than one `SAVE_CONFIG` block: it keeps
+the last one (the printer's calibration) and saves the old file as
+`<file>.before-save-fix`. An earlier urgent update left two in `printer.cfg`, the
+template's defaults ahead of the printer's own, after a commit that only mentioned
+`--urgent` was taken as urgent.
+
+The updater restarts itself when an update replaces `opencreator_updater.py`, so a
+new updater (and an urgent fix in it) runs within a minute, not after a reboot.
+Updaters from before that only switch to the new one at the next reboot.
 
 **No base yet** (an old install, or a file the updater hasn't seen): it looks
 through the template's git history for a version your live file is an unedited
@@ -82,7 +100,7 @@ The first run after install only notes the checkout's commit
   After new startup files go in, `startup/moonraker-repo.sh live` puts right a
   Moonraker checkout Moonraker calls invalid straight away (see
   [MOONRAKER_REPO.md](MOONRAKER_REPO.md)).
-- `version.txt` and the nginx snippets in `/usr/data/nginx/conf.d` are updated.
+- The nginx snippets in `/usr/data/nginx/conf.d` are updated.
 - GrumpyScreen's translations (`fs/usr/data/grumpyscreen/languages/*.json`) are copied
   beside its binary in `/usr/data/grumpyscreen/languages`, only where GrumpyScreen is
   installed. Languages you added yourself are kept. GrumpyScreen picks up changes the next
@@ -121,7 +139,9 @@ when they differ.
   successful flash (`.opencreator-updater/mcu-flashed.json` in the config folder). With
   `VERSION`, a board already reporting it is only recorded, so a printer that is already
   current isn't flashed again.
-- Only the out-of-date boards are flashed, never during a print.
+- Only the out-of-date boards are flashed, and only after Moonraker confirms an idle print state. If its status is
+  unavailable, malformed or unknown, Kalico and MCU updates are deferred and tried again later; they never assume
+  that an unreachable Moonraker means the printer is idle.
 - It doesn't wait for the configs: a config conflict doesn't hold the firmware (or Kalico)
   back, since Klipper breaks when they fall out of step, not over a config.
 - A live flash is tried once. A failed set of files is noted in
@@ -139,9 +159,15 @@ Over SSH on the printer, `oc-tunneled`:
 
 1. pulls the opencreator-fs checkout (`/usr/data/opencreator/opencreator-fs`) to the newest
    commit of its branch, the way Moonraker's update manager does on a SoC install;
-2. runs `opencreator_updater.py soc --tunneled`, which updates OpenCreator's own folders as
+2. brings the socat bridge (`/usr/prog/c5-tunnel-socat`) up to date from opencreator-tunnel's
+   `printer-socat` (a shallow checkout in `/usr/data/opencreator/opencreator-tunnel`): `c5_socat.py`
+   after a Python 3.8 syntax check, `identify_monitor` rebuilt when its source changed. The
+   running bridge isn't restarted (nothing on the SoC can tell whether a print is running); the
+   new one starts at the next boot;
+3. runs `opencreator_updater.py soc --tunneled`, which updates OpenCreator's own folders as
    described [above](#opencreators-own-folders-soc), including `tunneled` and the bridge's
-   startup scripts.
+   startup scripts. A new `oc-tunneled` itself arrives this way, so the first run after an
+   `oc-tunneled` change only takes effect from the run after it.
 
 Klipper and its config are on the SBC, which has its own updater, so configs, Kalico and MCU
 firmware are left alone. New startup scripts run from the next boot. `tunneled.sh` links the
