@@ -446,7 +446,7 @@ and runtime G-code offsets. Partial Z results are not kept if XY probing fails.
 Fluidd's Fans & Outputs panel shows the virtual output pins **flow_calibration**,
 **purge**, **purge_line**, **bed_leveling**, **bed_soak**, **clog_detection**,
 **lower_bed_on_end**, **dock_on_cancel**, **park_carriage_on_end**, **purge_wipe** (see Purge wipe),
-**quiet_mode**,
+**chamber_light** (see Chamber light), **quiet_mode**,
 **startup_tune**, and
 **print_start_tune** controls as on/off switches (plus **chamber_heat_fan_full** on the Pro,
 which keeps the chamber heater fan at 90% (`fan_speed`) instead of slowing it near the chamber target). They do not drive physical
@@ -615,7 +615,17 @@ clearance speed; the remaining pullback and exit toward X250 use the 600 mm/s
 clear-travel speed. The tool is activated only after final sensor verification.
 After a successful selection, acceleration is set to 30000 mm/s² for the move
 toward the print; a failed pickup restores the prior acceleration.
-The `chamber_led` starts at 100% white using `initial_WHITE: 1.0`.
+### Chamber light
+
+The **chamber_light** switch (default off, `C5_MISC_CHAMBER_LIGHT_ON`/`_OFF`,
+`chamber_light_default` in `printer.creator5.cfg`) turns the `[led chamber_led]`
+chamber light on at 100% white or off. Like the other Misc switches, its value
+is saved in `c5_misc_variables.cfg` and survives restarts. It drives the LED
+through the same LED helper as `SET_LED`, so `SET_LED LED=chamber_led WHITE=...`
+still controls the light directly. Before Klippy is ready the LED uses
+`initial_WHITE` from `printer.base.cfg` (`1.0`); once ready the switch restores
+and applies its saved state. Toggle it in Fluidd's Fans & Outputs or "On / Off"
+macro group, or with `SET_PIN PIN=chamber_light VALUE=1` (or `VALUE=0`).
 
 Virtual SD runs `C5_PRINT_STOP` automatically at successful end-of-file when
 `auto_creator5_start` is enabled. A file that already calls it is not run
